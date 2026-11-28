@@ -1,0 +1,255 @@
+\documentclass[10pt,a4paper,twocolumn]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.62in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue}
+\setlist{noitemsep,topsep=2pt,leftmargin=1.3em}
+\setlength{\dblfloatsep}{6pt}
+\setlength{\dbltextfloatsep}{8pt}
+\setlength{\textfloatsep}{8pt}
+\setlength{\intextsep}{6pt}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{7pt}{2.5pt}
+\titlespacing*{\subsection}{0pt}{4pt}{1.5pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small 02807 Computational Tools for Data Science (Autumn 2026)}
+\rhead{\small Group 40: Credit Card Fraud Detection}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+\twocolumn[
+\begin{center}
+  {\LARGE\bfseries Scalable Credit Card Fraud Detection: From Synthetic Diagnostics to Real-World Transaction Streams\par}
+  \vspace{5pt}
+  {\normalsize
+  Frederik Hougaard Sunesen (s260391),\;
+  Francisco Perp\'{e}tuo Alves (s253414),\;
+  David Maximilian Schabert (s262028),\\
+  Nicol\'{a}s Sandoval Fern\'{a}ndez (s260145),\;
+  Fr\'{e}d\'{e}ric Kah (s262240)
+  \par}
+  \vspace{2pt}
+  {\small Group 40 \textbar{} DTU Course 02807 Final Project \textbar{} Code: \url{https://github.com/FrKah/Fraud-Detection}\par}
+  \vspace{5pt}
+\end{center}
+\noindent\textbf{Summary.}
+We study credit card fraud detection on a 10,000-row synthetic Kaggle set and 284,807 real European transactions (ULB, 0.17\% fraud) split chronologically across two days. The synthetic data follows an exact 3-of-6 rule (0/9,999 errors) and hides scaling limits. Porting all course methods to the 284k stream shows where each tool breaks: PCY and Multistage prune 94.5\% and 99.1\% of pairs past break-even, indexed Numba LSH scans under 1\% of rows at roughly 2x BLAS speed, and DBSCAN core distance leads purely unsupervised scoring (0.141 PR-AUC) by avoiding fraud masking. Beyond the course, we tune two small PyTorch networks inside Day 1 via blocked-time CV: a Huber Autoencoder (1,187 parameters) that resists heavy tails and lifts LSH neighbor scoring from 0.715 to 0.751 PR-AUC, and a 1,601-parameter MLP matching tuned trees at 0.781 PR-AUC (single-seed $0.762 \pm 0.032$, 87.6\% Recall@1\%) on untouched Day 2.
+\vspace{3pt}
+\noindent\textbf{Course topics:} General clustering (K-Means, DBSCAN, Ward, CURE, Davies-Bouldin), frequent itemsets (A-Priori, PCY, Multistage, Multihash), and LSH.\\
+\textbf{Beyond-course:} PyTorch Huber Autoencoder and tiny MLP (main addition), SON, Bayardo rule pruning, cosine LSH, and LSH-kernel scoring.
+\vspace{6pt}
+\hrule
+\vspace{6pt}
+]
+
+\section{Problem, Data, and Split Design}
+
+Card networks process millions of payments daily while fewer than two in a thousand are fraudulent. False alarms waste analyst time, and missed attacks cost money directly. At realistic volumes, naive $O(n^2)$ search and pair counting stall, and accuracy or ROC-AUC hide poor ranking in the tiny fraud tail.
+
+We started with a Kaggle dataset~\cite{kaggle} of 10,000 synthetic rows (amount, hour, merchant category, foreign flag, location mismatch, device trust, 24-hour velocity, age, and label). Dropping one zero-amount row leaves 9,999 rows and 151 frauds (1.51\%), a useful glass-box check on what each method isolates. Auditing the labels, \texttt{is\_fraud} equals 1 if and only if at least three of six thresholds hold (\texttt{hour} $\le 3$, \texttt{device\_trust} $< 40$, \texttt{velocity} $\ge 5$, \texttt{foreign} $=1$, \texttt{loc\_mismatch} $=1$, or \texttt{amount} $> 900$), with zero errors. A boosted tree hits 0.985 PR-AUC immediately (our tiny MLP reaches 0.808), and 10k rows is too small for PCY or LSH to beat brute force.
+
+For a hard real stream, we added the ULB European card dataset~\cite{ulb}: 284,807 anonymized transactions over 48 hours with \texttt{Time}, \texttt{Amount}, and 28 PCA components (\texttt{V1}--\texttt{V28}). Dropping 1,081 exact duplicate rows (19 frauds) before splitting avoids leakage and zero-distance neighbors, leaving 283,726 rows and 473 frauds (0.167\%). Unlike Kaggle, 1,808 real rows have \texttt{Amount} $= 0$ (25 frauds, card-testing probes), so we kept them and used $\log(1+\text{Amount})$. Even standardized, PCA axes carry heavy tails: \texttt{V13} excess kurtosis is 0.2, while \texttt{V28} hits 959.4 and \texttt{Amount} hits 844.5.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fig1_ulb_split_and_drift.png}
+  \caption{ULB 48-hour profile: (a) 6-hour volume and fraud rate across the Day 1 $\to$ Day 2 split; (b) overnight mean PCA shift among frauds.}
+  \label{fig:split}
+\end{figure*}
+
+Real fraud arrives in short bursts: 164 of 472 consecutive ULB frauds occur within 60\,s and 314 within 5\,min (median gap 141\,s). A random split leaks bursts across train and test, while a chronological 70/30 cut (36.9\,h) drops the second night block (24--30\,h, 0.52\% fraud) from test. We therefore split chronologically at 24\,h into \textbf{Day 1 $\to$ Day 2} (Figure~\ref{fig:split}a): 144,236 training rows (272 frauds, 0.189\%) and 139,490 untouched test rows (201 frauds, 0.144\%, EUR\,26,122 stolen), with all scalers and quantiles fit strictly on Day 1. Figure~\ref{fig:split}b shows real overnight shift (mean fraud \texttt{V8} flips from $+2.20$ to $-0.74$). To verify burst leakage, an unregularized boosted tree drops from 0.569 PR-AUC on a random 50/50 split to 0.305 on Day 1 $\to$ Day 2.
+
+\section{General Clustering}
+
+We tested K-Means, DBSCAN, Ward, and CURE on both datasets, judging them by out-of-sample fraud ranking rather than internal geometry alone.
+
+On Kaggle, custom K-Means peaks in Silhouette at $k=7$ (low DBI across $k=7$--$9$) and separates risky segments (Cluster 3: 8.33\% fraud; Cluster 5: 5.92\%) from normal clusters at 0\% fraud. For DBSCAN, Ward, and CURE, amounts were log-transformed, hours cyclically encoded, and categories one-hot encoded. DBI alone misled: low scores came from marking 99\% of rows as noise in DBSCAN or creating singletons in CURE. At $\varepsilon=1.3$ and $\text{min\_samples}=10$, DBSCAN caught 63.6\% of frauds in 976 noise points (9.8\% precision), though its clusters only reflected one-hot categories ($\sqrt{2} > 1.3$). Intersecting DBSCAN noise with Ward's high-velocity cluster ($k=10$, 10.8\% precision) lifted precision to 19.5\% across 205 alerts.
+
+ULB exposed memory limits immediately. Our initial K-Means built an $(N, k, d)$ array (about 660\,MB/step at 144k rows), so we switched to vectorized K-Means++ with dot-product distances. On ULB Day 1 $\to$ Day 2 ($k=8$), nearest-centroid distance gave only 0.062 PR-AUC, below a plain 29D L2 norm (0.086). Cluster 5 shows why: K-Means++ placed 136 Day-1 frauds into a 176-row pocket (77.3\% fraud). On unseen Day 2, all 57 rows in Cluster 5 were frauds (100\% precision, 28.4\% recall), so as an unsupervised distance ranker it backfired because those frauds sat near their own centroid.
+
+Exact Ward needs an $O(n^2)$ distance matrix (about 166\,GB at 144k rows), so Ward and CURE ($r=10, \alpha=0.5$) ran on an 8k Day-1 sample (Day-2 PR-AUC 0.040 and 0.049). DBSCAN on a 15k Day-1 sample ($\varepsilon=6.5$, $\text{min\_samples}=15$), scored by distance to the nearest Day-1 core point, reached \textbf{0.141 PR-AUC} and \textbf{77.6\% Recall@1\%}, the best purely unsupervised ULB score. Because DBSCAN drops sparse Day-1 frauds from its core-point set before scoring Day 2, recurring Day-2 frauds cannot hide near yesterday's frauds (avoiding fraud-to-fraud masking).
+
+\section{Frequent Itemsets and Association Rules}
+
+We implemented A-Priori, PCY, Multistage PCY, Multihash PCY, and the beyond-course SON algorithm~\cite{son} from scratch and verified exact agreement against brute-force counting. On Kaggle's 25 coarse bins, PCY kept 268 of 276 pairs and failed to beat A-Priori's memory footprint; only finer 72-item binning pushed PCY and Multistage past break-even at 5\% support. Requiring at least 15 frauds and applying Bayardo's redundancy filter~\cite{bayardo} left 86 rules led by \texttt{\{night, loc\_mismatch, trust=low\}} (88\% confidence, 58x lift), yielding 69\% recall and 35\% precision as a 70/30 associative classifier~\cite{cba}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fig2_pcy_and_lsh_scaling.png}
+  \caption{ULB computational scaling: (a) candidate pair pruning on 61-item Day-1 tail baskets; (b) 29D query latency for 5,000 Day-2 rows against growing Day-1 index size.}
+  \label{fig:scale}
+\end{figure*}
+
+Dense binning of 29 ULB features would yield $\binom{29}{2}=406$ pairs/row. Instead, we emitted items only when features hit Day-1 extreme tails ($<2.5\%$ or $>97.5\%$), plus amount tiers and night hours, giving 61 items and sparse baskets (1.54 items/row over 144,236 rows). At 1\% support, A-Priori counted 1,711 pairs, \textbf{PCY pruned 94.5\% to 94}, and \textbf{Multistage PCY kept only the 15 truly frequent pairs} (Figure~\ref{fig:scale}a). At 2\%, both hash methods cut 1,653 candidates to zero. SON (4 chunks, 1\%) matched A-Priori in 0.92\,s (79 candidates for 74 itemsets) via a two-pass chunk-and-combine scheme suited to parallel MapReduce.
+
+Mining Day-1 fraud patterns ($\ge 15$ frauds, max length 3) with redundancy filtering yielded 2,329 rules; top triples such as \texttt{\{V9\_low, V12\_low, V28\_low\}} hit 100\% Day-1 confidence (530x lift). Ranking Day 2 by each transaction's highest matching rule confidence reached \textbf{0.231 PR-AUC} and \textbf{80.6\% Recall@1\%} (68.6\% stolen-euro recall). A hard union rule ($c \ge 50\%$) still fired 9,251 alerts (1.9\% precision, 88.6\% recall), showing that large rule sets work better as continuous rankers than binary OR-gates.
+
+\section{Scalable LSH-kNN and Neighbor Scoring}
+
+Because transactions are numeric vectors, we replaced Jaccard minhash with random hyperplanes for cosine distance~\cite{mmds}: each bit $h_v(x)=\mathbf{1}[v\cdot x > 0]$ uses $v\sim\mathcal{N}(0,I_d)$, banded across $b$ tables of $r$ bits with candidate probability $1-(1-p^r)^b$. Exact Euclidean distances are computed only on candidates to average the $k=10$ nearest distances. On Kaggle ($b=10, r=10$), a sparse $MM^T$ lookup with Numba checked 6.8\% of pairs, recovered 99\% of true neighbors, and cut Python runtime from 2.77\,s to 0.34\,s.
+
+At 144,236 ULB rows in 29D, materializing $MM^T$ exhausts RAM because large buckets spawn hundreds of millions of pairs. We replaced it with a CSR inverted bucket index ($O(bN)$ integers) queried in parallel Numba via per-query open-addressed hashing for $O(1)$ deduplication. With $b=12, r=12$, each Day-2 query checks under 1\% of Day 1 (1,388 candidates on average) with 0.997 score correlation to exact kNN. Across $N=10\text{k}$--$144\text{k}$ (Figure~\ref{fig:scale}b), indexed LSH runs roughly twice as fast as scikit-learn's multi-threaded BLAS brute force (0.57\,s vs.\ 1.11\,s for 5,000 queries); because BLAS has a near-optimal constant factor, inspecting $<1\%$ of points pays off mainly asymptotically as the gap widens with $N$.
+
+Unsupervised LSH-kNN reached only 0.077 PR-AUC on Day 2 (0.967 ROC-AUC) from the same fraud-to-fraud masking seen in K-Means: Day-1 frauds stay in the index, giving recurring Day-2 frauds small distances. Scoring Day 2 instead by the Gaussian kernel-weighted fraud rate of each point's top-15 LSH neighbors, $p_{\text{LSH}}(x) = \sum_{j\in N(x)} w_{ij} y_j / \sum w_{ij}$ with $w_{ij}=\exp(-\|x-x_j\|^2 / 2\sigma^2)$ and median-distance $\sigma$, reused the same index and raised PR-AUC nearly tenfold from \textbf{0.077 to 0.715} (81.6\% Recall@1\%) with no model training.
+
+\section{Beyond-Course Neural Networks}
+
+To compare the course tools against parametric models whose scoring time is $O(1)$ in index size $N$, we implemented two compact PyTorch networks. Both were selected strictly inside Day 1 using 4-fold blocked-time cross-validation over Day 1's four 6-hour blocks (Appendix~B), leaving Day 2 untouched until final 5-seed evaluation.
+
+\textbf{Unsupervised Huber Autoencoder.}
+An autoencoder compresses a 29-feature row through a narrow bottleneck; since 99.8\% of Day-1 rows are normal, unusual rows should reconstruct poorly. We use a symmetric 4-layer net ($29 \to 16 \to 6 \to 16 \to 29$, ReLU, \textbf{1,187 parameters}) trained with AdamW ($\text{lr}=3\times 10^{-3}$, weight decay $10^{-4}$, 15 epochs, batch 2,048).
+
+Standard MSE collapses on ULB (0.032 Day-2 PR-AUC) because kurtosis up to 959 lets extreme legitimate outliers dominate squared gradients. Switching to a tail-capped loss fixes this collapse: both \textbf{Huber (\texttt{SmoothL1})},
+\[
+L_1(e) = \begin{cases} \tfrac{1}{2}e^2 & |e| \le 1, \\ |e| - \tfrac{1}{2} & |e| > 1, \end{cases}
+\]
+and plain L1 performed similarly on Day-1 blocked CV (0.295 vs.\ 0.284 PR-AUC, with wide $\pm 0.25$ fold variance across 4 blocks), beating MSE (0.091) and bottleneck 10 (0.236). We kept Huber with mean L1 test error since its slope stays smooth near zero while capping outlier gradients at $\pm 1$. Standalone on Day 2, Huber AE reaches \textbf{0.085 PR-AUC} (single-seed $0.084 \pm 0.012$), which prevents MSE collapse but only ties plain L2 norm (0.086) because \texttt{V1}--\texttt{V28} are already PCA-decorrelated. Its real payoff is speed and combination: scoring 5,000 rows takes \textbf{1.0\,ms} (over 500x faster than LSH-kNN), and pairing it with LSH-Kernel (\textbf{LSH-Kernel + Huber AE}) lifts ROC-AUC from 0.907 to \textbf{0.969} and PR-AUC from 0.715 to \textbf{0.751}, beating Logistic Regression (0.723) with no supervised gradient fitting.
+
+\textbf{Supervised Tiny MLP.}
+Day 1 has 144k rows but only \textbf{272 frauds}, which sets the real overfitting limit. Large nets memorize Day-1 bursts that shift overnight, so we kept capacity tiny (529--1,601 parameters) using \texttt{Linear--BatchNorm1d--ReLU} blocks, \texttt{BCEWithLogitsLoss}, AdamW ($\text{lr}=3\times 10^{-3}$, 20 epochs), and mini-batches of \textbf{2,048}. Large batches matter under 0.19\% prevalence: a batch of 64 has zero frauds in about 89\% of updates, while 2,048 averages roughly 4 frauds per step.
+
+On Day-1 blocked CV, the top compact configs overlapped within one standard deviation: $(32,16)$ without dropout ($0.791 \pm 0.056$), single-layer $(16)$ with dropout 0.2 ($0.775 \pm 0.053$), and $(32,16)$ with \texttt{pos\_weight}=10 ($0.767 \pm 0.044$). Refitting that top 1,601-parameter config across 5 seeds on full Day 1 and testing once on Day 2 reached \textbf{0.781 PR-AUC} as an ensemble (single-seed $0.762 \pm 0.032$), \textbf{75.1\% Precision@201}, \textbf{87.6\% Recall@1\%}, and \textbf{72.7\% euro recall}, matching tuned Random Forest (0.772) and HistGBDT (0.753) with far fewer parameters (Table~\ref{tab:main}).
+
+\begin{table*}[t]
+\centering
+\caption{Untouched ULB Day-2 results (139,490 rows, 201 frauds, EUR\,26,122). P@201: precision at top 201; R@1\% / \$R@1\%: count and euro recall in top 1\% (1,395 alerts).}
+\label{tab:main}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Method} & \textbf{Category} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{P@201} & \textbf{R@1\%} & \textbf{\$R@1\%} \\
+\midrule
+L2 Norm (29D baseline) & Unsup. & 0.961 & 0.086 & 14.9\% & 58.2\% & 28.9\% \\
+K-Means ($k=8$, centroid dist.) & Unsup. (Course) & 0.964 & 0.062 & 4.0\% & 55.2\% & 30.1\% \\
+Ward Hierarchical (8k sample) & Unsup. (Course) & 0.960 & 0.040 & 6.5\% & 27.9\% & 9.1\% \\
+CURE (8k sample, $r=10$) & Unsup. (Course) & 0.914 & 0.049 & 7.0\% & 44.8\% & 39.0\% \\
+DBSCAN core-dist ($\varepsilon=6.5$, 15k) & Unsup. (Course) & 0.969 & \textbf{0.141} & \textbf{19.9\%} & \textbf{77.6\%} & \textbf{62.4\%} \\
+Indexed LSH-kNN ($b=12, r=12$) & Unsup. (Course+) & 0.967 & 0.077 & 8.5\% & 54.2\% & 51.8\% \\
+MSE Autoencoder ($b=6$, naive) & Unsup. (Beyond) & 0.949 & 0.032 & 3.0\% & 33.3\% & 13.8\% \\
+Huber Autoencoder ($b=6$, 5-seed) & Unsup. (Beyond) & 0.953 & 0.085 & 14.4\% & 49.3\% & 36.3\% \\
+\midrule
+Assoc.\ Rules (Day-1 max-conf) & Rule (Course+) & 0.969 & 0.231 & 32.8\% & 80.6\% & 68.6\% \\
+LSH-Kernel (Day-1 neighbors) & Neighb.\ (Course+) & 0.907 & 0.715 & 71.6\% & 81.6\% & 65.1\% \\
+LSH-Kernel + Huber AE & Hybrid (Both) & 0.969 & 0.751 & 71.6\% & 83.6\% & 66.3\% \\
+\midrule
+Logistic Regression ($C=0.01$) & Sup.\ Ref. & 0.969 & 0.723 & 70.6\% & 86.1\% & 66.1\% \\
+HistGBDT ($d=3$, balanced) & Sup.\ Ref. & 0.976 & 0.753 & 71.6\% & 84.1\% & 71.3\% \\
+Random Forest (200 trees, $d=12$) & Sup.\ Ref. & \textbf{0.980} & 0.772 & 74.1\% & 86.1\% & 66.4\% \\
+\textbf{Tiny MLP (1,601 params, 5-seed)} & \textbf{Sup.\ (Beyond)} & 0.960 & \textbf{0.781} & \textbf{75.1\%} & \textbf{87.6\%} & \textbf{72.7\%} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Evaluation, Error Analysis, and Conclusion}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.83\textwidth]{figures/fig3_pr_curves_and_pu.png}
+  \caption{Day-2 ranking: (a) Precision-Recall curves; (b) 5-seed scarce-label (PU) curve from 15 to 272 confirmed Day-1 frauds.}
+  \label{fig:pr}
+\end{figure*}
+
+Table~\ref{tab:main} and Figure~\ref{fig:pr}a show why ROC-AUC cannot be trusted under 0.144\% imbalance: K-Means, L2 norm, LSH-kNN, DBSCAN, and Tiny MLP all sit between 0.953 and 0.969 ROC-AUC while their PR-AUC runs from 0.040 to 0.781.
+
+In real banking, chargeback labels arrive late, so Figure~\ref{fig:pr}b reveals only 15 to 100 of the 272 Day-1 frauds (5 seeds each) while leaving all other Day-1 rows unlabeled. With just \textbf{15 known frauds}, the tiny MLP reaches \textbf{0.519 PR-AUC} (vs.\ 0.319 for Logistic Regression and 0.256 for LSH-Kernel), rising to 0.642 at 50 frauds. Adding the Huber AE to LSH-Kernel boosts ROC strongly at 15 frauds (0.695 to 0.956) by catching unseen attacks, slightly dilutes top-tail PR at 15--50 frauds, and pulls ahead once $\ge 100$ frauds are confirmed (0.580 to 0.751).
+
+Inspecting the top 1\% Day-2 alerts (1,395 rows) explains why unsupervised models stall near 0.14 PR-AUC. Together, DBSCAN (156), LSH-kNN (109), and Huber AE (99) catch 162 of 201 frauds, missing \textbf{39 stealth frauds} (mean L2 norm \textbf{7.72}; normal payments average 5.25). Meanwhile, \textbf{813 legitimate rows} flagged by all three average norm \textbf{26.13} and \textbf{EUR\,905} (median EUR\,190): without labels, an expensive legitimate purchase looks far more unusual than a quiet fraud. Figure~\ref{fig:hard} shows how the MLP reaches 0.78 PR-AUC: it pushes almost all 813 legitimate outliers near zero and catches 18 of those 39 stealth frauds (176/201 in top 1\%, missing 25).
+
+\begin{figure}[!tb]
+  \centering
+  \includegraphics[width=0.85\columnwidth]{figures/fig4_ae_vs_mlp.png}
+  \caption{Day-2 AE error vs.\ MLP score: MLP suppresses nearly all 813 legitimate outliers and catches 18 of 39 stealth frauds.}
+  \label{fig:hard}
+\end{figure}
+
+Two dataset limits remain: ULB covers 48 hours (no weekly payday or seasonal drift), and PCA anonymization hides readable rules like Kaggle's, which is why keeping Kaggle as a short glass-box check stayed useful.
+
+Different tools fit different regimes here. DBSCAN core-point distance (0.141 PR-AUC) and the 1\,ms Huber AE are the best cold-start options because they resist masking and heavy tails. For pattern mining at scale, Multistage PCY and SON prune over 99\% of pair candidates and reach 80.6\% Recall@1\%. Once 15 to 50 verified chargebacks arrive, the 1,601-parameter MLP takes over (0.52 to 0.78 PR-AUC), while LSH-Kernel + Huber AE hits 0.751 PR-AUC using only the course LSH index and the autoencoder.
+
+\section*{AI Declaration}
+Generative AI (Claude, Anthropic; Gemini/Antigravity) was used to assist with code refactoring, Numba/PyTorch debugging, character-limit checks, and prose editing. All experiments, validations, and design choices were run and verified by the group.
+
+\begin{thebibliography}{9}
+\footnotesize\raggedright
+\setlength{\itemsep}{1pt}
+\bibitem{kaggle} Kaggle, \emph{Credit Card Fraud Detection Dataset}, \url{https://www.kaggle.com/datasets/miadul/credit-card-fraud-detection-dataset} (accessed Oct.\ 2026).
+\bibitem{ulb} A.~Dal Pozzolo, O.~Caelen, R.~A. Johnson, and G.~Bontempi, ``Calibrating probability with undersampling for unbalanced classification,'' \emph{IEEE SSCI}, pp.\ 159--166, 2015.
+\bibitem{mmds} J.~Leskovec, A.~Rajaraman, and J.~D. Ullman, \emph{Mining of Massive Datasets}, 3rd ed., Cambridge Univ.\ Press, 2020.
+\bibitem{bayardo} R.~J. Bayardo, R.~Agrawal, and D.~Gunopulos, ``Constraint-based rule mining in large, dense databases,'' \emph{Data Mining and Knowledge Discovery}, 4(2--3):217--240, 2000.
+\bibitem{cba} B.~Liu, W.~Hsu, and Y.~Ma, ``Integrating classification and association rule mining,'' \emph{Proc.\ 4th KDD}, pp.\ 80--86, 1998.
+\bibitem{son} A.~Savasere, E.~Omiecinski, and S.~Navathe, ``An efficient algorithm for mining association rules in large databases,'' \emph{Proc.\ 21st VLDB}, pp.\ 432--444, 1995.
+\end{thebibliography}
+
+\clearpage
+\onecolumn
+\appendix
+
+\section{Group Member Contributions}
+\begin{table}[h]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{6.5cm}>{\raggedright\arraybackslash}p{4.8cm}@{}}
+\toprule
+\textbf{Member (Student ID)} & \textbf{Primary Code / Analysis Ownership} & \textbf{Report Sections} \\
+\midrule
+Francisco Perp\'{e}tuo Alves (s253414) & Kaggle cleaning, EDA, custom K-Means & Sec.\ 1 (Kaggle), Sec.\ 2 (K-Means) \\
+Nicol\'{a}s Sandoval Fern\'{a}ndez (s260145) & DBSCAN, Ward hierarchical, CURE, DBI critique & Sec.\ 2 (DBSCAN, Ward, CURE) \\
+David Maximilian Schabert (s262028) & A-Priori, PCY, Multistage, Multihash, SON, rules & Sec.\ 3 (Frequent Itemsets \& Rules) \\
+Frederik Hougaard Sunesen (s260391) & Synthetic audit, ULB 284k benchmark, PyTorch AE \& MLP, unified edit & Sec.\ 1, Sec.\ 5, Sec.\ 6, ULB ports \\
+Fr\'{e}d\'{e}ric Kah (s262240) & Cosine random-hyperplane LSH-kNN, Numba optimization & Sec.\ 4 (LSH-kNN) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Day-1 Blocked-Time Cross-Validation Details}
+All neural-network choices were evaluated strictly inside Day 1 (four 6-hour blocks: 0--6\,h, 6--12\,h, 12--18\,h, 18--24\,h; train on 3 blocks, validate on the held-out 6-hour block) before testing once on untouched Day 2.
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model Configuration} & \textbf{Params} & \textbf{Key Setting} & \textbf{Day-1 CV ROC} & \textbf{Day-1 CV PR-AUC} \\
+\midrule
+Autoencoder (\texttt{MSE, b=6}) & 1,187 & MSE loss, L2 score & $0.9175 \pm 0.0539$ & $0.0914 \pm 0.0815$ \\
+\textbf{Autoencoder (\texttt{Huber, b=6})} & \textbf{1,187} & \textbf{SmoothL1 loss, L1 score} & $\mathbf{0.9484 \pm 0.0352}$ & $\mathbf{0.2953 \pm 0.2583}$ \\
+Autoencoder (\texttt{L1, b=6}) & 1,187 & L1 loss, L1 score & $0.9524 \pm 0.0295$ & $0.2839 \pm 0.2338$ \\
+Autoencoder (\texttt{Huber, b=10}) & 1,319 & Wider bottleneck & $0.9377 \pm 0.0421$ & $0.2357 \pm 0.2242$ \\
+\midrule
+MLP \texttt{(16)} + BCE & 529 & Dropout 0.2, wd $10^{-2}$ & $0.9788 \pm 0.0189$ & $0.7747 \pm 0.0529$ \\
+MLP \texttt{(32,16)} + BCE & 1,601 & Dropout 0.3, wd $10^{-2}$ & $0.9627 \pm 0.0381$ & $0.7609 \pm 0.0372$ \\
+MLP \texttt{(32,16)} + wBCE(10) & 1,601 & \texttt{pos\_weight}=10, Drop 0.3 & $0.9656 \pm 0.0309$ & $0.7673 \pm 0.0442$ \\
+\textbf{MLP \texttt{(32,16)} + BCE (noDrop)} & \textbf{1,601} & \textbf{Dropout 0.0, wd $10^{-4}$} & $\mathbf{0.9769 \pm 0.0162}$ & $\mathbf{0.7914 \pm 0.0561}$ \\
+MLP \texttt{(128,64)} + BCE & 12,545 & Dropout 0.3, wd $10^{-2}$ & $0.9703 \pm 0.0235$ & $0.7863 \pm 0.0447$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Code Structure and Reproducibility}
+All notebooks and scripts live at \url{https://github.com/FrKah/Fraud-Detection} and are submitted with this report:
+\begin{itemize}
+  \item \texttt{credit\_card\_fraud\_eda.ipynb}, \texttt{K\_means\_alg.ipynb} (branch \texttt{person\_1}): Kaggle cleaning, EDA, and K-Means.
+  \item \texttt{frequent\_itemsets.ipynb} (branch \texttt{person\_3}): From-scratch A-Priori, PCY, Multistage, Multihash, SON, and Kaggle rule mining.
+  \item \texttt{LSH\_kNN\_anomaly.ipynb} (branch \texttt{person\_5}): Random-hyperplane LSH-kNN and sparse Numba optimization on Kaggle.
+  \item \texttt{ulb\_real\_benchmark\_and\_nn.ipynb}, \texttt{src/algorithms.py}, \texttt{scripts/07\_final\_experiments\_and\_figures.py} (branch \texttt{person\_4}): Self-contained ULB 284k download and cleaning, scalable ports of all course methods, Day-1 blocked CV, 5-seed PyTorch Huber Autoencoder and Tiny MLP, scarce-label PU curve, and figure generation. Requires Python $\ge 3.10$ with \texttt{numpy, pandas, scipy, scikit-learn, numba, torch, matplotlib, pyarrow}.
+\end{itemize}
+
+\end{document}

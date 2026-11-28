@@ -1,0 +1,4 @@
+data_real/creditcard.csv
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
